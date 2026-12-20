@@ -65,10 +65,11 @@ def _request(
         # Reading audio/JSON belongs inside the same boundary as sending:
         # transport and decode errors can contain credential-bearing details.
         return read_response(response)
-    except httpx.HTTPStatusError as exc:
-        raise RuntimeError(
-            f"ElevenLabs request failed (HTTP {exc.response.status_code})"
-        ) from None
+        except httpx.HTTPStatusError as exc:
+    raise RuntimeError(
+        f"ElevenLabs request failed (HTTP {exc.response.status_code}): "
+        f"{exc.response.text[:1000]}"
+    ) from None
     except Exception as exc:
         # Preserve the error category, never its message, headers, URL, or body.
         raise RuntimeError(
