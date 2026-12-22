@@ -402,10 +402,166 @@ class LocalFactStore(FactStore):
         return self._path
 
 
+
+@FactStoreRegistry.register("supabase")
+class SupabaseFactStore(FactStore):
+    """Persistent fact store using Supabase's PostgREST API.
+
+    Uses the existing ``httpx`` dependency, so no extra Python package or lock
+    file change is needed. Configure SUPABASE_URL and
+    SUPABASE_SERVICE_ROLE_KEY in the hosting environment. The service-role key
+    must never be placed in client/ESP32 firmware or committed to source.
+    """
+
+    def __init__(self, path: str | Path | None = None, *, max_facts: int = 1000) -> None:
+        del path  # Supabase stores facts remotely; retained for factory compatibility.
+        self._max_facts = int(max_facts)
+        if self._max_facts <= 0:
+            raise ValueError("max_facts must be a positive integer")
+        self._url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+        self._key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+        if not self._url or not self._key:
+            raise RuntimeError(
+                "Supabase memory requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY environment variables"
+            )
+        import httpx
+        self._client = httpx.Client(
+            base_url=f"{self._url}/rest/v1/",
+            headers={
+                "apikey": self._key,
+                "Authorization": f"Bearer {self._key}",
+                "Content-Type": "application/json",
+            },
+            timeout=20.0,
+        )
+        self._table = "alfred_memory_facts"
+
+    def _request(self, method: str, *, params: dict | None = None, json_body: Any = None,
+                 headers: dict | None = None) -> Any:
+        response = self._client.request(
+            method, self._table, params=params, json=json_body, headers=headers
+        )
+        response.raise_for_status()
+        if not response.content:
+            return None
+        return response.json()
+
+    @staticmethod
+    def _to_fact(row: dict) -> Fact:
+        from datetime import datetime
+        stamp = row.get("created_at")
+        try:
+            if isinstance(stamp, (int, float)):
+                created = float(stamp)
+            elif stamp:
+                created = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+            else:
+                created = 0.0
+        except (TypeError, ValueError, OverflowError):
+            created = 0.0
+        return Fact(
+            text=str(row.get("text", "")),
+            source=str(row.get("source", "")),
+            created_at=created if math.isfinite(created) else 0.0,
+            trust=str(row.get("trust", "")),
+        )
+
+    def add(self, text: str, source: str = "") -> bool:
+        return self.add_with_trust(text, source=source, trust=TRUST_AUTO)
+
+    def add_with_trust(self, text: str, source: str = "", trust: str = "") -> bool:
+        text = (text or "").strip()
+        if not text:
+            return False
+        trust = (trust or "").strip().lower()
+        if trust not in {"", TRUST_AUTO, TRUST_TRUSTED, TRUST_UNTRUSTED}:
+            trust = TRUST_UNTRUSTED
+        # The generated normalized column and unique index in the SQL migration
+        # make this insert idempotent even when two workers race.
+        result = self._request(
+            "POST", params={"on_conflict": "text_normalized"},
+            json_body={"text": text, "source": source, "trust": trust},
+            headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+        )
+        if result:
+            # Retain only the newest max_facts rows. Select IDs first because
+            # PostgREST mutation ordering/offset support varies by version.
+            rows = self._request("GET", params={"select": "id", "order": "created_at.desc,id.desc",
+                                                 "limit": "10000"}) or []
+            stale_ids = [str(row["id"]) for row in rows[self._max_facts:]]
+            if stale_ids:
+                self._request("DELETE", params={"id": f"in.({','.join(stale_ids)})"})
+            return True
+        # If duplicate, hostile derivations can quarantine an existing copy.
+        if trust not in _RECALLABLE_TIERS:
+            rows = self._request("GET", params={"select": "id,trust", "text_normalized": f"eq.{text.lower()}"}) or []
+            if rows and str(rows[0].get("trust", "")) in _RECALLABLE_TIERS:
+                self._request("PATCH", params={"id": f"eq.{rows[0]['id']}"},
+                              json_body={"trust": trust or TRUST_UNTRUSTED},
+                              headers={"Prefer": "return=minimal"})
+        return False
+
+    def list(self) -> List[Fact]:
+        rows = self._request("GET", params={"select": "text,source,created_at,trust",
+                                             "order": "created_at.asc,id.asc",
+                                             "limit": str(self._max_facts)}) or []
+        return [self._to_fact(row) for row in rows]
+
+    def set_trust(self, index: int, trust: str) -> bool:
+        trust = (trust or "").strip().lower()
+        if trust not in {TRUST_AUTO, TRUST_TRUSTED, TRUST_UNTRUSTED}:
+            raise ValueError(f"Unknown fact trust tier: {trust!r}")
+        rows = self._request("GET", params={"select": "id", "order": "created_at.asc,id.asc",
+                                             "limit": str(self._max_facts)}) or []
+        if not 0 <= index < len(rows):
+            return False
+        self._request("PATCH", params={"id": f"eq.{rows[index]['id']}"},
+                      json_body={"trust": trust}, headers={"Prefer": "return=minimal"})
+        return True
+
+    def promote_reviewed(self, index: int, expected_text: str) -> bool:
+        rows = self._request("GET", params={"select": "id,text,trust",
+                                             "order": "created_at.asc,id.asc",
+                                             "limit": str(self._max_facts)}) or []
+        if not 0 <= index < len(rows):
+            return False
+        row = rows[index]
+        if row.get("text") != expected_text or str(row.get("trust", "")) in _RECALLABLE_TIERS:
+            return False
+        changed = self._request("PATCH", params={"id": f"eq.{row['id']}",
+                                                   "text": f"eq.{expected_text}",
+                                                   "trust": f"eq.{row.get('trust', '')}"},
+                                json_body={"trust": TRUST_TRUSTED},
+                                headers={"Prefer": "return=representation"})
+        return bool(changed)
+
+    def clear(self) -> int:
+        total = self.count()
+        self._request("DELETE", params={"id": "not.is.null"})
+        return total
+
+    def count(self) -> int:
+        response = self._client.head(
+            self._table, params={"select": "id"},
+            headers={"Prefer": "count=exact", "Range": "0-0"},
+        )
+        response.raise_for_status()
+        content_range = response.headers.get("content-range", "")
+        try:
+            return int(content_range.rsplit("/", 1)[1])
+        except (IndexError, ValueError):
+            rows = self._request("GET", params={"select": "id", "limit": "1000"}) or []
+            return len(rows)
+
+    def close(self) -> None:
+        self._client.close()
+
 def _ensure_fact_store_backends_registered() -> None:
     """Restore built-in fact-store registrations if a test cleared registries."""
     if not FactStoreRegistry.contains("local"):
         FactStoreRegistry.register_value("local", LocalFactStore)
+    if not FactStoreRegistry.contains("supabase"):
+        FactStoreRegistry.register_value("supabase", SupabaseFactStore)
 
 
 def create_fact_store(
@@ -416,9 +572,7 @@ def create_fact_store(
 ) -> FactStore:
     """Construct a fact store for the configured *backend*.
 
-    Only the ``"local"`` (on-disk JSONL) backend is supported today; the
-    registry-backed constructor exists so additional backends can be added
-    without changing the service or CLI wiring.
+    The ``local`` JSONL and ``supabase`` PostgREST backends are supported.
     """
     _ensure_fact_store_backends_registered()
     key = (backend or "local").strip().lower()
@@ -439,11 +593,15 @@ def load_configured_facts(config: Any) -> List[Fact]:
     coupling them to the service lifecycle.
     """
     memory = getattr(config, "memory", None)
-    if memory is None or not getattr(memory, "enabled", False):
+    enabled = bool(getattr(memory, "enabled", False)) or os.environ.get(
+        "OPENJARVIS_MEMORY_ENABLED", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if memory is None or not enabled:
         return []
 
+    backend = os.environ.get("OPENJARVIS_MEMORY_BACKEND", getattr(memory, "backend", "local"))
     store = create_fact_store(
-        getattr(memory, "backend", "local"),
+        backend,
         path=getattr(memory, "facts_path", None),
         max_facts=getattr(memory, "max_facts", 1000),
     )
@@ -461,6 +619,7 @@ __all__ = [
     "Fact",
     "FactStore",
     "LocalFactStore",
+    "SupabaseFactStore",
     "create_fact_store",
     "load_configured_facts",
 ]

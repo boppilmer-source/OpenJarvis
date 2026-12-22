@@ -272,8 +272,13 @@ def build_memory_service(
         if svc is not None:
             svc.start()
     """
+    import os
+
     mem = getattr(config, "memory", None)
-    if mem is None or not getattr(mem, "enabled", False):
+    enabled = bool(getattr(mem, "enabled", False)) or os.environ.get(
+        "OPENJARVIS_MEMORY_ENABLED", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if mem is None or not enabled:
         return None
     if engine is None:
         return None
@@ -283,8 +288,9 @@ def build_memory_service(
         logger.debug("Memory service disabled: no extraction model available")
         return None
 
+    backend = os.environ.get("OPENJARVIS_MEMORY_BACKEND", getattr(mem, "backend", "local"))
     store = create_fact_store(
-        getattr(mem, "backend", "local"),
+        backend,
         path=getattr(mem, "facts_path", None),
         max_facts=getattr(mem, "max_facts", 1000),
     )

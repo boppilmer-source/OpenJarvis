@@ -18,6 +18,7 @@ from openjarvis.memory.store import (
     Fact,
     FactStore,
     LocalFactStore,
+    SupabaseFactStore,
     create_fact_store,
     load_configured_facts,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "FactStore",
     "FactExtractor",
     "LocalFactStore",
+    "SupabaseFactStore",
     "MemoryService",
     "build_memory_service",
     "create_fact_store",
